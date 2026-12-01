@@ -81,6 +81,11 @@
   svg.spark{width:100%;height:90px;background:var(--bg);border-radius:8px}
   .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:13px;margin:10px 0}
   .kv div:nth-child(odd){color:var(--muted)}
+  .evlist{display:flex;flex-direction:column;gap:2px;font-size:13px}
+  .ev{display:grid;grid-template-columns:auto 1fr auto;gap:10px;padding:7px 4px;border-bottom:1px solid var(--line);align-items:center}
+  .evt{color:var(--muted);font-size:12px}
+  .evn{font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .evc{white-space:nowrap} .evc.bad{color:var(--bad)}
   .raw{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-break:break-all;background:var(--bg);padding:8px;border-radius:8px;direction:ltr}
 </style>
 </head>
@@ -92,6 +97,7 @@
   <span class="meta">Gateway: <span id="gwInfo" class="num">—</span></span>
   <span class="meta">חיישנים: <span id="count" class="num">0</span></span>
   <span class="spacer"></span>
+  <button id="btnLog">יומן שינויים (<span id="logCount" class="num">0</span>)</button>
   <button id="btnLogout">התנתקות</button>
 </header>
 
@@ -135,6 +141,16 @@
   </form>
 </div>
 
+<!-- change log -->
+<div id="log" class="overlay">
+  <div class="panel" style="width:min(560px,100%)">
+    <h2>יומן שינויים</h2>
+    <div class="meta" style="margin-bottom:8px">שינויי דלת ואור. השינויים שנרשמים כשהדף סגור מגיעים מהסקריפט שרץ ברקע.</div>
+    <div id="logBody"></div>
+    <div class="actions"><button id="logClose">סגור</button></div>
+  </div>
+</div>
+
 <!-- details -->
 <div id="detail" class="overlay">
   <div class="panel">
@@ -143,6 +159,7 @@
     <input type="text" id="dAlias">
     <div class="kv" id="dKv"></div>
     <div id="dCharts"></div>
+    <div id="dEvents"></div>
     <label>Payload אחרון</label>
     <div class="raw" id="dRaw"></div>
     <div class="actions">
@@ -156,7 +173,8 @@
 /* ------------------------------------------------------------ config */
 const DEFAULTS = {
   host: "wss://a121b314.ala.eu-central-1.emqxsl.com:8084/mqtt",
-  topic: "agsense/igs03mp/#"
+  topic: "agsense/igs03mp/#",
+  eventsTopic: "agsense/events/#"
 };
 const STALE_MS = 5 * 60 * 1000;     // card greys out after 5 min without data
 const HIST_MAX = 240;               // points kept per sensor (~4 h at 1/min)
@@ -171,6 +189,8 @@ const aliases = store.get("ags.aliases", {});
 const sensors = store.get("ags.sensors", {});   // mac -> {reading, hist, ...}
 const names = {};                               // mac -> BLE name from scan responses
 let gwSeen = {};                                // gw -> last ts
+let eventLog = store.get("ags.events", []);     // [{ts(ISO), mac, name, field, from, to}]
+const WATCH = {door_open:["closed","open"], light:["dark","light"]};
 
 /* ------------------------------------------------------------ decoding */
 function hexToBytes(h){
@@ -237,6 +257,13 @@ function handleLine(line){
   if(name) names[mac]=name;
   if(!reading) return;
   const s = sensors[mac] || (sensors[mac]={hist:[]});
+  if(s.reading && ts - s.ts < 180000){            // only compare with a recent previous reading
+    for(const [f,words] of Object.entries(WATCH)){
+      const o=s.reading[f], n=reading[f];
+      if(o!==undefined && o!==null && n!==undefined && n!==null && o!==n)
+        addEvents([{ts:new Date(ts).toISOString(), mac, name:names[mac]||"", field:f, from:words[+o], to:words[+n]}]);
+    }
+  }
   s.mac=mac; s.gw=gw; s.rssi=+rssi; s.ts=ts; s.raw=hex; s.reading=reading;
   if(names[mac]) s.bleName=names[mac];
   if(reading.temp_c!==undefined){
@@ -252,6 +279,39 @@ function handleMessage(text){
          text=walk(JSON.parse(text)).join("\n"); }catch(e){}
   }
   text.split(/[\r\n]+/).forEach(handleLine);
+}
+
+/* ------------------------------------------------------------ change log */
+function evKey(e){ return e.mac+"|"+e.field+"|"+e.to+"|"+Math.round(Date.parse(e.ts)/1000); }
+function addEvents(list){
+  const seen=new Set(eventLog.map(evKey));
+  let added=false;
+  for(const e of list){ if(!e || !e.mac || isNaN(Date.parse(e.ts))) continue;
+    const k=evKey(e); if(!seen.has(k)){ seen.add(k); eventLog.push(e); added=true; } }
+  if(!added) return;
+  eventLog.sort((a,b)=>Date.parse(b.ts)-Date.parse(a.ts));
+  eventLog=eventLog.slice(0,200);
+  store.set("ags.events",eventLog);
+  renderLog(); scheduleRender();
+}
+function handleEventsMessage(text){
+  try{ const o=JSON.parse(text); addEvents(Array.isArray(o)?o:(o.events||[])); }catch(e){}
+}
+const FIELD_HE={door_open:"דלת", light:"אור"};
+const WORD_HE={open:"פתוחה", closed:"סגורה", light:"אור", dark:"חושך"};
+function evText(e){ return `${FIELD_HE[e.field]||e.field}: ${WORD_HE[e.from]||e.from} ← ${WORD_HE[e.to]||e.to}`; }
+function evRows(list){
+  if(!list.length) return `<div class="meta">אין עדיין שינויים מתועדים.</div>`;
+  return `<div class="evlist">`+list.map(e=>{
+    const s=sensors[e.mac], nm=s?displayName(s):(aliases[e.mac]||e.name||e.mac);
+    const bad = (e.field==="door_open" && e.to==="open");
+    return `<div class="ev"><span class="evt num">${new Date(e.ts).toLocaleString("he-IL",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"})}</span>
+      <span class="evn">${esc(nm)}</span><span class="evc${bad?' bad':''}">${esc(evText(e))}</span></div>`;
+  }).join("")+`</div>`;
+}
+function renderLog(){
+  $("logCount").textContent=eventLog.length;
+  if($("log").classList.contains("show")) $("logBody").innerHTML=evRows(eventLog);
 }
 
 /* ------------------------------------------------------------ rendering */
@@ -335,8 +395,13 @@ function openDetail(mac){
   $("dKv").innerHTML=rows.map(([k,v])=>`<div>${k}</div><div class="num">${esc(v)}</div>`).join("");
   $("dCharts").innerHTML = spark(s.hist,"temp","טמפרטורה °C","#e0603b") + spark(s.hist,"hum","לחות %","#2f6fde");
   $("dRaw").textContent=s.raw;
+  const mine=eventLog.filter(e=>e.mac===mac).slice(0,10);
+  $("dEvents").innerHTML = mine.length ? `<label>שינויים אחרונים</label>`+evRows(mine) : "";
   $("detail").classList.add("show");
 }
+$("btnLog").onclick=()=>{ $("log").classList.add("show"); $("logBody").innerHTML=evRows(eventLog); };
+$("logClose").onclick=()=>$("log").classList.remove("show");
+$("log").addEventListener("click",e=>{ if(e.target.id==="log") $("log").classList.remove("show"); });
 $("dClose").onclick=()=>$("detail").classList.remove("show");
 $("detail").addEventListener("click",e=>{ if(e.target.id==="detail") $("detail").classList.remove("show"); });
 $("dSave").onclick=()=>{
@@ -362,8 +427,12 @@ function connect(cfg){
     gotConnect=true; setConn("on","מחובר");
     $("login").classList.remove("show"); $("lErr").textContent="";
     client.subscribe(cfg.topic,{qos:0});
+    client.subscribe(DEFAULTS.eventsTopic,{qos:1});
   });
-  client.on("message",(t,m)=>handleMessage(new TextDecoder().decode(m)));
+  client.on("message",(t,m)=>{
+    const txt=new TextDecoder().decode(m);
+    if(t.startsWith("agsense/events/")) handleEventsMessage(txt); else handleMessage(txt);
+  });
   client.on("reconnect",()=>setConn("wait","מתחבר מחדש…"));
   client.on("offline",()=>setConn("err","לא מחובר"));
   client.on("error",err=>{
@@ -394,10 +463,11 @@ $("btnLogout").onclick=()=>{
 };
 
 /* ------------------------------------------------------------ start */
-render();
+render(); renderLog();
 if(location.hash==="#demo"){
   // offline demo: feeds a few captured lines so the page can be checked without a broker
   window.feedDemo = lines => lines.forEach(l=>handleMessage(l));
+  window.feedEvents = txt => handleEventsMessage(txt);
   setConn("on","דמו");
 } else {
   const c=store.get("ags.conn",{});
