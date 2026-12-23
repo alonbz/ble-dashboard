@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 DEFAULT_HOST = "a121b314.ala.eu-central-1.emqxsl.com"
 DEFAULT_PORT = 8883
 DEFAULT_TOPIC = "agsense/igs03mp/#"
-CSV_FIELDS = ["ts", "gateway", "mac", "rssi", "type", "name", "battery_mv", "current_ma",
+CSV_FIELDS = ["ts", "gateway", "mac", "rssi", "type", "name", "battery_mv", "current_ma", "temp_raw",
               "temp_c", "hum_pct", "door_open", "light", "acc_x", "acc_y", "acc_z", "extra"]
 
 names = {}  # MAC -> device name (learned from scan responses, if active scan is on)
@@ -107,6 +107,19 @@ def decode_k7800p(d: bytes):
 # LEFOO LFH10 as wired here: -20..60 C (confirm against the transmitter's display).
 AI_RANGE_C = (-20.0, 60.0)
 AI_FAULT_UA = (3600, 21000)   # outside this = open loop / short / supply fault
+
+# ---- per-sensor calibration: corrected = raw * gain + offset (degrees C)
+# 2CD3AD0BC60F: 2-point check 2026-12-23 vs LFH10 display (8.3/8.7 fridge, 21.2-21.3/21.6 room)
+CAL = {
+    "2CD3AD0BC60F": {"offset": -0.4, "gain": 1.0},
+}
+
+def apply_cal(mac, reading):
+    c = CAL.get(mac)
+    if c and reading.get("temp_c") is not None:
+        reading["temp_raw"] = reading["temp_c"]
+        reading["temp_c"] = round(reading["temp_c"] * c.get("gain", 1.0) + c.get("offset", 0.0), 2)
+    return reading
 
 def decode_ibs08ad(d: bytes):
     """INGICS iBS08AD-A manufacturer data, company ID already stripped:
@@ -275,6 +288,7 @@ def handle_record(sink, ts, gateway, mac, rssi, raw_hex):
         names[mac] = name
     if not reading:
         return
+    apply_cal(mac, reading)
     row = {"ts": ts, "gateway": gateway, "mac": mac, "rssi": int(rssi),
            "name": names.get(mac, ""), **reading}
     sink.emit(row)
