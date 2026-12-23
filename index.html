@@ -108,6 +108,7 @@
     <option value="KKM_KSensor">KKM KSensor</option>
     <option value="Jimi_K7800P">Jimi K7800P</option>
     <option value="PTEN_Temp">P T EN (טמפ׳)</option>
+    <option value="INGICS_iBS08AD">iBS08AD (4-20mA)</option>
   </select>
   <select id="sortF">
     <option value="name">מיון: שם</option>
@@ -190,7 +191,10 @@ const sensors = store.get("ags.sensors", {});   // mac -> {reading, hist, ...}
 const names = {};                               // mac -> BLE name from scan responses
 let gwSeen = {};                                // gw -> last ts
 let eventLog = store.get("ags.events", []);     // [{ts(ISO), mac, name, field, from, to}]
-const WATCH = {door_open:["closed","open"], light:["dark","light"]};
+const WATCH = {door_open:["closed","open"], light:["dark","light"], loop_ok:["fault","ok"]};
+// iBS08AD-A 4-20mA scaling: 4 mA .. 20 mA = AI_RANGE_C (LEFOO LFH10 as wired: -20..60 C)
+const AI_RANGE_C = [-20, 60];
+const AI_FAULT_UA = [3600, 21000];
 
 /* ------------------------------------------------------------ decoding */
 function hexToBytes(h){
@@ -223,6 +227,15 @@ function decodeKSensor(d){
   else if(r.temp_c===0 && r.hum_pct===0){ r.flag="אין חיישן T/H?"; delete r.temp_c; delete r.hum_pct; }
   return r;
 }
+function decodeIBS08AD(d){
+  // 88 BC | batt LE (10 mV) | flags | AA AA | current uA LE | ... | model 0x53 at [19]
+  if(d.length<20 || d[0]!==0x88 || d[1]!==0xBC || d[19]!==0x53) return null;
+  const ua=d[7]|(d[8]<<8), [lo,hi]=AI_RANGE_C;
+  const r={type:"INGICS_iBS08AD", battery_mv:(d[2]|(d[3]<<8))*10, current_ma:ua/1000};
+  if(ua>=AI_FAULT_UA[0] && ua<=AI_FAULT_UA[1]){ r.temp_c=Math.round((lo+(ua-4000)*(hi-lo)/16000)*100)/100; r.loop_ok=true; }
+  else { r.loop_ok=false; r.flag="תקלה בלולאת 4-20mA ("+(ua/1000).toFixed(2)+" mA): נתק, קצר או ספק"; }
+  return r;
+}
 function decodeK7800P(d){
   if(d.length<17) return null;
   const s=d[16], door=(s>>2)&3, light=s&3;
@@ -242,6 +255,7 @@ function decodePayload(hex){
     } else if(t===0xFF && data.length>=2){
       const cid=data[0]|(data[1]<<8);
       if(cid===0x7E7D) reading=decodeK7800P(data.subarray(2))||reading;
+      else if(cid===0x082C) reading=decodeIBS08AD(data.subarray(2))||reading;
     }
   }
   return [reading,name];
@@ -297,14 +311,14 @@ function addEvents(list){
 function handleEventsMessage(text){
   try{ const o=JSON.parse(text); addEvents(Array.isArray(o)?o:(o.events||[])); }catch(e){}
 }
-const FIELD_HE={door_open:"דלת", light:"אור"};
-const WORD_HE={open:"פתוחה", closed:"סגורה", light:"אור", dark:"חושך"};
+const FIELD_HE={door_open:"דלת", light:"אור", loop_ok:"לולאת 4-20mA", online:"שידור"};
+const WORD_HE={open:"פתוחה", closed:"סגורה", light:"אור", dark:"חושך", ok:"תקין", fault:"תקלה", lost:"נעלם"};
 function evText(e){ return `${FIELD_HE[e.field]||e.field}: ${WORD_HE[e.from]||e.from} ← ${WORD_HE[e.to]||e.to}`; }
 function evRows(list){
   if(!list.length) return `<div class="meta">אין עדיין שינויים מתועדים.</div>`;
   return `<div class="evlist">`+list.map(e=>{
     const s=sensors[e.mac], nm=s?displayName(s):(aliases[e.mac]||e.name||e.mac);
-    const bad = (e.field==="door_open" && e.to==="open");
+    const bad = (e.field==="door_open" && e.to==="open") || e.to==="fault" || e.to==="lost";
     return `<div class="ev"><span class="evt num">${new Date(e.ts).toLocaleString("he-IL",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"})}</span>
       <span class="evn">${esc(nm)}</span><span class="evc${bad?' bad':''}">${esc(evText(e))}</span></div>`;
   }).join("")+`</div>`;
@@ -321,7 +335,7 @@ function scheduleRender(){ if(!renderTimer) renderTimer=setTimeout(()=>{renderTi
 let persistTimer=null;
 function persist(){ clearTimeout(persistTimer); persistTimer=setTimeout(()=>store.set("ags.sensors", sensors), 2000); }
 
-const typeLabel={KKM_KSensor:"KKM", Jimi_K7800P:"K7800P", PTEN_Temp:"P T EN"};
+const typeLabel={KKM_KSensor:"KKM", Jimi_K7800P:"K7800P", PTEN_Temp:"P T EN", INGICS_iBS08AD:"iBS08AD 4-20mA"};
 function displayName(s){ return aliases[s.mac] || s.bleName || s.mac; }
 function ago(ts){
   const s=Math.round((Date.now()-ts)/1000);
@@ -361,7 +375,9 @@ function render(){
       ${(t||h)?`<div class="vals">${t}${h}</div>`:""}
       ${st}
       ${r.acc?`<div class="row acc" dir="ltr" style="justify-content:flex-end"><span>X <b class="num">${r.acc[0]}</b></span><span>Y <b class="num">${r.acc[1]}</b></span><span>Z <b class="num">${r.acc[2]}</b></span><span>mg</span></div>`:""}
+      ${r.current_ma!==undefined?`<div class="row"><span>זרם <b class="num">${r.current_ma.toFixed(2)} mA</b></span><span>טווח <b class="num">${AI_RANGE_C[0]}…${AI_RANGE_C[1]}°C</b></span></div>`:""}
       ${r.flag?`<div class="flag">${esc(r.flag)}</div>`:""}
+      ${stale?`<div class="flag">⚠ אין שידור ${ago(s.ts).replace("לפני ","מלפני ")}</div>`:""}
       <div class="row">${bat}<span>RSSI <b class="num">${s.rssi}</b></span><span>${ago(s.ts)}</span></div>
     </div>`;
   }).join("");
@@ -391,6 +407,7 @@ function openDetail(mac){
   const rows=[["MAC",mac],["סוג",typeLabel[r.type]||r.type],["שם BLE",s.bleName||"—"],["Gateway",s.gw],
     ["עדכון אחרון",new Date(s.ts).toLocaleString("he-IL")],["RSSI",s.rssi]];
   if(r.battery_mv!==undefined) rows.push(["סוללה",r.battery_mv+" mV"]);
+  if(r.current_ma!==undefined) rows.push(["זרם",r.current_ma.toFixed(3)+" mA"],["טווח המרה","4–20 mA = "+AI_RANGE_C[0]+"…"+AI_RANGE_C[1]+" °C"]);
   if(r.acc) rows.push(["תאוצה X/Y/Z (mg)",r.acc.join(" / ")]);
   $("dKv").innerHTML=rows.map(([k,v])=>`<div>${k}</div><div class="num">${esc(v)}</div>`).join("");
   $("dCharts").innerHTML = spark(s.hist,"temp","טמפרטורה °C","#e0603b") + spark(s.hist,"hum","לחות %","#2f6fde");

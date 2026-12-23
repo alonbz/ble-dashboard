@@ -6,6 +6,8 @@ Decodes:
   * KKM KSensor   (Eddystone UUID 0xFEAA, frame 0x21)  - battery / temp / humidity / accel
   * Jimi K7800P   (manufacturer ID 0x7E7D)             - temp / humidity / door / light
   * "P T EN" temp (service data UUID 0x2A6E)           - temperature
+  * INGICS iBS08AD-A (manufacturer ID 0x082C, 88BC, model 0x53)
+                    4-20mA input -> current, temperature (scaled), battery
 
 Modes:
   1) Live from EMQX:
@@ -20,13 +22,13 @@ state.json, and the last 50 changes published (retained) to agsense/events/igs03
 for the dashboard's change log.
 Requires (for mqtt mode only):  pip install paho-mqtt
 """
-import argparse, csv, json, os, ssl, sys, time
+import argparse, csv, json, os, ssl, sys, threading, time
 from datetime import datetime, timezone
 
 DEFAULT_HOST = "a121b314.ala.eu-central-1.emqxsl.com"
 DEFAULT_PORT = 8883
 DEFAULT_TOPIC = "agsense/igs03mp/#"
-CSV_FIELDS = ["ts", "gateway", "mac", "rssi", "type", "name", "battery_mv",
+CSV_FIELDS = ["ts", "gateway", "mac", "rssi", "type", "name", "battery_mv", "current_ma",
               "temp_c", "hum_pct", "door_open", "light", "acc_x", "acc_y", "acc_z", "extra"]
 
 names = {}  # MAC -> device name (learned from scan responses, if active scan is on)
@@ -101,6 +103,28 @@ def decode_k7800p(d: bytes):
         "light": {1: False, 2: True}.get(light),
     }
 
+# ---- iBS08AD-A 4-20mA scaling: transmitter range that 4 mA .. 20 mA maps to.
+# LEFOO LFH10 as wired here: -20..60 C (confirm against the transmitter's display).
+AI_RANGE_C = (-20.0, 60.0)
+AI_FAULT_UA = (3600, 21000)   # outside this = open loop / short / supply fault
+
+def decode_ibs08ad(d: bytes):
+    """INGICS iBS08AD-A manufacturer data, company ID already stripped:
+    88 BC | batt(2,LE,10mV) | flags | AA AA | current uA (2,LE) | ... | model 0x53 at [19]."""
+    if len(d) < 20 or d[0] != 0x88 or d[1] != 0xBC or d[19] != 0x53:
+        return None
+    ua = d[7] | (d[8] << 8)
+    lo, hi = AI_RANGE_C
+    r = {"type": "INGICS_iBS08AD", "battery_mv": (d[2] | (d[3] << 8)) * 10,
+         "current_ma": round(ua / 1000, 3)}
+    if AI_FAULT_UA[0] <= ua <= AI_FAULT_UA[1]:
+        r["temp_c"] = round(lo + (ua - 4000) * (hi - lo) / 16000, 2)
+        r["loop_ok"] = True
+    else:
+        r["loop_ok"] = False
+        r["extra"] = f"loop fault ({ua} uA)"
+    return r
+
 def decode_payload(raw_hex: str):
     """Return (reading_dict or None, name or None)."""
     try:
@@ -122,6 +146,8 @@ def decode_payload(raw_hex: str):
             cid = data[0] | (data[1] << 8)
             if cid == 0x7E7D:
                 reading = decode_k7800p(data[2:]) or reading
+            elif cid == 0x082C:
+                reading = decode_ibs08ad(data[2:]) or reading
     return reading, name
 
 
@@ -161,22 +187,50 @@ class EventLog:
     Publishes the last MAX_EVENTS changes as one retained MQTT message, so the
     dashboard shows the history the moment it is opened, on any device.
     """
-    WATCH = {"door_open": ("closed", "open"), "light": ("dark", "light")}
+    WATCH = {"door_open": ("closed", "open"), "light": ("dark", "light"),
+             "loop_ok": ("fault", "ok"), "online": ("lost", "ok")}
+    STALE_TYPES = {"INGICS_iBS08AD", "Jimi_K7800P"}   # alert when these stop transmitting
+    STALE_SEC = 300
     MAX_EVENTS = 50
 
     def __init__(self, state_path="state.json", csv_path="events.csv", topic="agsense/events/igs03mp"):
         self.state_path, self.csv_path, self.topic = state_path, csv_path, topic
         self.client = None
+        self.lock = threading.Lock()
+        self.last_seen = {}
         try:
             with open(state_path, encoding="utf-8") as f:
                 saved = json.load(f)
             self.state, self.events = saved.get("state", {}), saved.get("events", [])
         except (OSError, ValueError):
             self.state, self.events = {}, []
+        now = time.time()
+        for mac, st in self.state.items():          # grace period after a restart
+            if st.get("type") in self.STALE_TYPES:
+                self.last_seen[mac] = now
 
     def check(self, row):
+        with self.lock:
+            if row.get("type") in self.STALE_TYPES:
+                row["online"] = True
+                self.last_seen[row["mac"]] = time.time()
+            self._check(row)
+
+    def tick(self):
+        """Called every ~30 s: records 'online: ok -> lost' for silent sensors."""
+        now = time.time()
+        with self.lock:
+            for mac, seen in list(self.last_seen.items()):
+                st = self.state.get(mac, {})
+                if now - seen > self.STALE_SEC and st.get("online", True):
+                    self._check({"ts": datetime.now(timezone.utc).isoformat(), "mac": mac,
+                                 "name": names.get(mac, ""), "type": st.get("type"), "online": False})
+
+    def _check(self, row):
         mac, changed = row["mac"], []
         prev = self.state.setdefault(mac, {})
+        if row.get("type"):
+            prev["type"] = row["type"]
         for field, words in self.WATCH.items():
             new = row.get(field)
             if new is None:
@@ -306,7 +360,10 @@ def run_mqtt(args, sink):
     c.on_connect, c.on_message = on_connect, on_message
     events.client = c
     c.connect(args.host, args.port, keepalive=60)
-    c.loop_forever()
+    c.loop_start()
+    while True:
+        time.sleep(30)
+        events.tick()
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
