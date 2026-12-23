@@ -195,6 +195,16 @@ const WATCH = {door_open:["closed","open"], light:["dark","light"], loop_ok:["fa
 // iBS08AD-A 4-20mA scaling: 4 mA .. 20 mA = AI_RANGE_C (LEFOO LFH10 as wired: -20..60 C)
 const AI_RANGE_C = [-20, 60];
 const AI_FAULT_UA = [3600, 21000];
+// per-sensor calibration: corrected = raw * gain + offset (C). Keep in sync with igs_mqtt_decoder.py
+// 2CD3AD0BC60F: 2-point check 2026-12-23 vs LFH10 display (fridge 8.3/8.7, room 21.2-21.3/21.6)
+const CAL = { "2CD3AD0BC60F": {offset:-0.4, gain:1.0} };
+function applyCal(mac, r){
+  const c=CAL[mac];
+  if(c && r.temp_c!==undefined && r.temp_c!==null){
+    r.temp_raw=r.temp_c; r.temp_c=Math.round((r.temp_c*(c.gain??1)+(c.offset??0))*100)/100; r.cal=c;
+  }
+  return r;
+}
 
 /* ------------------------------------------------------------ decoding */
 function hexToBytes(h){
@@ -270,6 +280,7 @@ function handleLine(line){
   const [reading,name]=decodePayload(hex);
   if(name) names[mac]=name;
   if(!reading) return;
+  applyCal(mac, reading);
   const s = sensors[mac] || (sensors[mac]={hist:[]});
   if(s.reading && ts - s.ts < 180000){            // only compare with a recent previous reading
     for(const [f,words] of Object.entries(WATCH)){
@@ -407,6 +418,7 @@ function openDetail(mac){
   const rows=[["MAC",mac],["סוג",typeLabel[r.type]||r.type],["שם BLE",s.bleName||"—"],["Gateway",s.gw],
     ["עדכון אחרון",new Date(s.ts).toLocaleString("he-IL")],["RSSI",s.rssi]];
   if(r.battery_mv!==undefined) rows.push(["סוללה",r.battery_mv+" mV"]);
+  if(r.cal) rows.push(["כיול",`${r.cal.offset>=0?"+":""}${r.cal.offset}°C (לפני כיול: ${r.temp_raw.toFixed(2)}°C)`]);
   if(r.current_ma!==undefined) rows.push(["זרם",r.current_ma.toFixed(3)+" mA"],["טווח המרה","4–20 mA = "+AI_RANGE_C[0]+"…"+AI_RANGE_C[1]+" °C"]);
   if(r.acc) rows.push(["תאוצה X/Y/Z (mg)",r.acc.join(" / ")]);
   $("dKv").innerHTML=rows.map(([k,v])=>`<div>${k}</div><div class="num">${esc(v)}</div>`).join("");
